@@ -141,6 +141,29 @@ Two special keys are supported inside every argument object:
   2. `_arguments`: an array of positional arguments that is appended at the
      end of the argument list.
 
+An optional top-level `wait` key may be added to delay submission of the
+next level until the listed processes have completed successfully. It is
+an array of process names from `.exec`; for example:
+
+```json
+"wait": ["geofabric"]
+```
+
+After a level containing any listed process is submitted, the orchestrator
+waits for all jobs in that level to finish with `COMPLETED` before invoking
+the next consecutive level. This is useful when an executable inspects
+input files at submission time (for example, datatool/gistool extracting
+bounding boxes from a shapefile produced by `geofabric`).
+
+An optional top-level `wait-delay` key delays submission of the next level
+by the given number of seconds after a waited level completes:
+
+```json
+"wait-delay": 60
+```
+
+The default is `0`.
+
 # Execution semantics
 Every entry in `order` describes how the corresponding process takes part
 in the workflow:
@@ -149,20 +172,26 @@ in the workflow:
      the same template or interface as the first level, but without any
      dependency, and its submission IDs are recorded in the log only and
      are not part of the ordered hierarchy.
-  2. Positive integers: the process takes part in the layered, ordered
-     hierarchy. Every distinct positive `order` value is an execution
-     level, and levels are submitted in ascending order. All invocations
-     of a level may run concurrently once every invocation of the
-     immediately preceding level has completed successfully. Every
-     invocation of a level receives a SLURM `afterok` dependency on all
-     submission IDs produced by the preceding level only; invocations
-     within the same level, including multiple argument objects of the
-     same process, never depend on each other.
+  2. Positive integers: the process takes part in layered, ordered
+     graphs. Every maximal run of consecutive positive `order` values
+     (for example, `1,2,3,4` or `7,8,9`) defines a separate graph; a gap
+     in the ordered integers starts a new graph with no dependencies on
+     the preceding graph. Within a graph, every distinct `order` value
+     is an execution level, and levels are submitted in ascending order.
+     All invocations of a level may run concurrently once every
+     invocation of the immediately preceding level has completed
+     successfully. Every invocation of a level receives a SLURM `afterok`
+     dependency on all submission IDs produced by the preceding level of
+     the same graph only; invocations within the same level, including
+     multiple argument objects of the same process, never depend on each
+     other.
 
 For example, in a configuration with `met: 3`, `gis: 2`, and `remap: 4`,
 the `gis` jobs are submitted first, the `met` job is submitted with a
 success dependency on the `gis` job IDs, and the `remap` job is submitted
-with a success dependency on the `met` job ID.
+with a success dependency on the `met` job ID. If another component has
+`order: 7`, it starts a separate graph and is submitted without any
+dependency on the `gis`, `met`, or `remap` jobs.
 
 Processes are submitted either through a submission template (the
 `submission` section) or through their own executable interface (an empty
@@ -170,20 +199,28 @@ Processes are submitted either through a submission template (the
 
   1. Submission templates are copied into the cache directory; a
      `#SBATCH --parsable` directive, and (for ordered processes beyond
-     the first level) a `#SBATCH --dependency=afterok:id1:id2:...`
-     directive are inserted, and the process invocation is appended as
-     an `srun` line before the template is passed to `sbatch`.
+     the first level of their graph) a
+     `#SBATCH --dependency=afterok:id1:id2:...` directive are inserted,
+     and the process invocation is appended as an `srun` line before the
+     template is passed to `sbatch`.
   2. Interface-based processes are expected to submit the job to the
      scheduler themselves, and their interfaces must accept `--parsable`
      (and `--dependency=<id1:id2:...>` for ordered processes beyond the
-     first level) arguments, where the dependency value is a
-     colon-separated list of job IDs, similar to `datatool`'s
+     first level of their graph) arguments, where the dependency value is
+     a colon-separated list of job IDs, similar to `datatool`'s
      `extract-dataset.sh` and `gistool`'s `extract-gis.sh`.
 
 A SLURM `afterok` dependency makes a job *eligible* to run only after all
 of its parent jobs have completed successfully. If a parent job fails,
 its dependent jobs remain ineligible and are never run. The orchestrator
-does not monitor, retry, or restart submitted jobs.
+does not monitor, retry, or restart submitted jobs unless the optional
+`wait` clause is configured.
+
+When the optional `wait` clause is configured, the orchestrator blocks
+before submitting the next level and polls `squeue` and `sacct` until all
+jobs of the configured level are terminal; any non-`COMPLETED` state aborts
+the workflow before dependent jobs are submitted. After a successful wait,
+the optional `wait-delay` grace period is applied before submission resumes.
 
 # Configuration checks
 Before any job is submitted, the orchestrator verifies that:
@@ -195,7 +232,10 @@ Before any job is submitted, the orchestrator verifies that:
   3. `order` values are either `-1` or positive integers (`0` and
      negative values other than `-1` are invalid),
   4. submission templates are readable files, and path-like executables
-     exist and are executable.
+     exist and are executable,
+  5. if present, `wait` is an array of non-empty strings naming processes
+     defined in `.exec`,
+  6. if present, `wait-delay` is a non-negative integer number of seconds.
 
 A failed submission, or a submission that does not return a parsable
 SLURM job ID, stops the orchestrator before any dependent job of the
@@ -216,12 +256,16 @@ and to run the model-specific workflows, is given in the
 
 # Limitations
 The current implementation purposely keeps the workflow semantics simple:
-  1. no monitoring of submitted jobs,
+  1. no monitoring of submitted jobs unless the optional `wait` clause is
+     configured (the orchestrator then polls `squeue`/`sacct` only at the
+     configured level boundaries),
   2. no retry, rebound, restart, or resume of failed or interrupted jobs,
-  3. dependencies are expressed as scalar `order` ranks that build a
-     layered workflow graph; arbitrary user-declared parent-child
-     dependencies are not supported,
-  4. scheduling is fully delegated to SLURM after submission.
+  3. dependencies are expressed as scalar `order` ranks that build
+     layered workflow graphs, one per maximal run of consecutive positive
+     integers; arbitrary user-declared parent-child dependencies are not
+     supported,
+  4. scheduling is delegated to SLURM after submission; waiting blocks the
+     orchestrator process, not the SLURM jobs.
 
 # Support
 Please open a new ticket on the Issues tab of the current repository in case of any problem.

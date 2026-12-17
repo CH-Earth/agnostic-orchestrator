@@ -127,6 +127,78 @@ valid_job_id () {
   [[ $job_id =~ $job_id_pattern ]]
 }
 
+# return 0 when the given process is listed in the optional `.wait`
+# clause of the configuration file
+wait_for_process () {
+  local process=$1
+  jq -e --arg process "$process" \
+    '(.wait // []) | index($process) != null' "$conf" >/dev/null
+}
+
+# return 0 while any task belonging to the given job ID is still active
+job_is_active () {
+  local job_id=$1
+  squeue -h -u "$USER" -o '%i|%T' 2>/dev/null |
+    awk -F'|' -v id="$job_id" '
+      {
+        split($1, parts, ";")
+        jid = parts[1]
+        if (jid == id || index(jid, id "_") == 1) active = 1
+      }
+      END { exit active ? 0 : 1 }'
+}
+
+# wait until all given SLURM job IDs have reached a terminal state and
+# verify that every allocation record finished with state COMPLETED;
+# returns non-zero when any job did not complete successfully
+wait_for_jobs () {
+  local job_id record state
+  local failed=0
+  local waited_records
+
+  for job_id in "$@"; do
+    # remove optional `;cluster` suffix
+    job_id="${job_id%%;*}"
+
+    # poll until no active task remains for this job or any of its
+    # array tasks, and accounting records are terminal
+    while true; do
+      if job_is_active "$job_id"; then
+        sleep 10
+        continue
+      fi
+
+      waited_records="$(sacct -j "$job_id" -X -n -P -o JobID,State 2>/dev/null || true)"
+      if [[ -n "$waited_records" ]] && ! awk -F'|' '
+          $2 ~ /^(PENDING|RUNNING|CONFIGURING|COMPLETING|SUSPENDED|STOPPED|RESIZING|SIGNALING|STAGE_OUT|REQUEUED)([^A-Za-z_]|$)/ { active=1 }
+          END { exit active ? 0 : 1 }' <<< "$waited_records"; then
+        break
+      fi
+
+      sleep 10
+    done
+
+    while IFS='|' read -r record state; do
+      [[ -z "$record" ]] && continue
+      if [[ "$state" != "COMPLETED" ]]; then
+        echo "$(basename $0): ERROR! job ${record} finished with state \`${state}\`" >&2
+        failed=1
+      fi
+    done <<< "$waited_records"
+  done
+
+  return "$failed"
+}
+
+# append a machine-readable wait record to the log file
+log_wait () {
+  local level=$1
+  local job_ids=$2
+  local state=$3
+  local record="event=wait timestamp=$(date +'%Y-%m-%dT%H:%M:%S%z') level=${level} job_ids=${job_ids} state=${state}"
+  printf '%s\n' "$record" >> "$log"
+}
+
 # append a machine-readable submission record to the log file
 log_submission () {
   local level=$1
@@ -170,9 +242,12 @@ for key in "${derivedKeys[@]}"; do
       break
     fi
   done
+  if [[ "${key}" == "wait" || "${key}" == "wait-delay" ]]; then
+    found=true
+  fi
   if [[ "${found}" == "false" ]]; then
     echo "$(basename $0): ERROR! \`${key}\` is not a valid top-level key in ${conf}" >&2
-    echo "$(basename $0): valid top-level keys are: ${mainKeys[*]}" >&2
+    echo "$(basename $0): valid top-level keys are: ${mainKeys[*]} wait wait-delay" >&2
     exit 1
   fi
 done
@@ -228,6 +303,40 @@ if [[ -n "$badValues" ]]; then
     "processes or positive integers for ordered processes;" \
     "offending key(s): ${badValues}" >&2
   exit 1
+fi
+
+# Check optional `wait` clause: must be an array of process names
+# present in `.exec`
+if [[ "$(jq -r 'has("wait")' "$conf")" == "true" ]]; then
+  if [[ "$(jq -r '.wait | type' "$conf")" != "array" ]]; then
+    echo "$(basename $0): ERROR! \`.wait\` must be an array of process names" >&2
+    exit 1
+  fi
+
+  if [[ "$(jq -r '[.wait[] | select((type != "string") or (. == ""))] | length' "$conf")" -gt 0 ]]; then
+    echo "$(basename $0): ERROR! \`.wait\` entries must be non-empty strings" >&2
+    exit 1
+  fi
+
+  mapfile -t waitProcesses < <(jq -r '.wait[]' "$conf")
+  for process in "${waitProcesses[@]}"; do
+    if [[ "$(jq -r --arg process "$process" '.exec | has($process)' "$conf")" != "true" ]]; then
+      echo "$(basename $0): ERROR! \`.wait\` references unknown process: ${process}" >&2
+      exit 1
+    fi
+  done
+fi
+
+# Check optional `wait-delay`: non-negative integer seconds to wait after
+# a configured wait level completes
+waitDelay=0
+if [[ "$(jq -r 'has("wait-delay")' "$conf")" == "true" ]]; then
+  if [[ "$(jq -r '.["wait-delay"] | type' "$conf")" != "number" ]] || \
+     [[ "$(jq -r '.["wait-delay"] | (floor == .) and (. >= 0)' "$conf")" != "true" ]]; then
+    echo "$(basename $0): ERROR! \`.wait-delay\` must be a non-negative integer" >&2
+    exit 1
+  fi
+  waitDelay="$(jq -r '.["wait-delay"]' "$conf")"
 fi
 
 # Check that submission templates and path-like executables exist
@@ -311,21 +420,66 @@ done
 
 
 # second execute those with a positive `order` value (i.e., dependant
-# processes); distinct `order` values define execution levels, and every
-# invocation of a level is only eligible to run after all invocations of
-# the immediately preceding level have completed successfully
+# processes); every maximal run of consecutive positive integers defines
+# an independent layered graph. Distinct `order` values within a run
+# define execution levels, and every invocation of a level is only
+# eligible to run after all invocations of the immediately preceding
+# level have completed successfully. A gap in the ordered integers starts
+# a new graph with no dependencies on the preceding graph.
 mapfile -t ordered_levels < <(extract "select_levels(.order)")
 
-# submission IDs of the preceding level; empty for the first level
+# submission IDs of the preceding level within the current graph; empty
+# for the first level of every graph
 parent_ids=()
 
+# most recently processed level, used to detect gaps between graphs
+previous_level=""
+
+# whether the most recently processed level contains a process that
+# the optional `.wait` clause requires to finish before the next level
+wait_previous="false"
+
 for level in "${ordered_levels[@]}"; do
+
+  # a gap in the ordered integers starts a new independent graph: the
+  # first level of the new graph must not depend on the previous graph
+  if [[ -n "$previous_level" && "$level" -gt $(( previous_level + 1 )) ]]; then
+    parent_ids=()
+  fi
+
+  # if the preceding level was configured to be waited for and this level
+  # continues the same layered graph, block until the preceding level's
+  # jobs have completed successfully before submitting this level
+  if [[ -n "$previous_level" && "$level" -eq $(( previous_level + 1 )) && "$wait_previous" == "true" ]]; then
+    waited_ids=""
+    join_ids waited_ids "${parent_ids[@]}"
+    echo "$(basename $0): Waiting for level ${previous_level} job(s)" \
+      "(${waited_ids}) to complete before level ${level}..."
+    log_wait "$previous_level" "$waited_ids" "waiting"
+    if ! wait_for_jobs "${parent_ids[@]}"; then
+      log_wait "$previous_level" "$waited_ids" "failed"
+      echo "$(basename $0): ERROR! wait for level ${previous_level} failed;" \
+        "no dependent job is submitted" >&2
+      exit 1
+    fi
+    log_wait "$previous_level" "$waited_ids" "completed"
+    echo "$(basename $0): Level ${previous_level} job(s) completed successfully"
+    if [[ "$waitDelay" -gt 0 ]]; then
+      echo "$(basename $0): Delaying ${waitDelay}s before level ${level}..."
+      log_wait "$previous_level" "$waited_ids" "settling"
+      sleep "$waitDelay"
+      log_wait "$previous_level" "$waited_ids" "settled"
+    fi
+  fi
 
   # submission IDs collected while submitting the current level
   level_ids=()
 
   # processes whose `order` value equals the current level
   mapfile -t level_processes < <(extract "select_processes(.order; ${level})")
+
+  # whether this level must complete before the next level is submitted
+  wait_previous="false"
 
   # all invocations of this level share the same dependency: the
   # complete set of submission IDs from the preceding level only
@@ -335,6 +489,10 @@ for level in "${ordered_levels[@]}"; do
   fi
 
   for sec in "${level_processes[@]}"; do
+
+    if wait_for_process "$sec"; then
+      wait_previous="true"
+    fi
 
     # select executable and run the process
     executable=$(extract ".exec[\"${sec}\"]")
@@ -383,8 +541,10 @@ for level in "${ordered_levels[@]}"; do
 
   done
 
-  # the jobs of the current level become the parents of the next level;
-  # independent (`order = -1`) job IDs are never added here
+  # the jobs of the current level become the parents of the next level
+  # within this graph; independent (`order = -1`) job IDs are never
+  # added here
   parent_ids=("${level_ids[@]}")
+  previous_level="$level"
 
 done
